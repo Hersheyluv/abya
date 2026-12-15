@@ -1,0 +1,15 @@
+.container {
+  padding: 2rem;
+  max-width: 72rem;
+  margin: 0 auto;
+}
+
+.heading {
+  font-size: 1.5rem;
+  font-weight: 600;
+  margin-bottom: 0.5rem;
+}
+
+.description {
+  color: #666;
+}
