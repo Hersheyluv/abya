@@ -6,10 +6,7 @@ u[g] (§3), hard constraints C1-C6 (§4), and the two-stage lexicographic
 objective via two sequential CpSolver().Solve() calls (§5), with status
 handling per §6.
 
-Uses the real ortools.sat.python.cp_model API shape. Numeric constraint
-bodies for C5 (no-duplicate-outfit) and the infeasibility pre-checks are
-TODO-stubbed per docs/roadmap.md Phase 6; everything else here is a complete,
-correct model skeleton.
+Uses the real ortools.sat.python.cp_model API shape.
 """
 from dataclasses import dataclass
 from typing import Optional
@@ -87,10 +84,78 @@ def _precheck_feasibility(
                     f"day {day.day_index}'s occasion '{day.occasion}' / weather "
                     f"'{day.weather_condition}'."
                 )
-    # TODO: also check sum(max_reuse[g] for g suitable in category c across all
-    # days) >= number of days requiring category c, per garment pool, per
-    # docs/math-formulation.md §6.
+    category_demand: dict[str, int] = {}
+    for day in days:
+        for category in day.required_categories:
+            category_demand[category] = category_demand.get(category, 0) + 1
+
+    for category, demand in category_demand.items():
+        suitable_garment_ids: set[int] = set()
+        for day in days:
+            if category not in day.required_categories:
+                continue
+            for g in wardrobe_by_category.get(category, []):
+                if is_suitable(g, day.occasion, day.weather_condition):
+                    suitable_garment_ids.add(g.id)
+        supply = sum(max_reuse.get(g_id, 0) for g_id in suitable_garment_ids)
+        if supply < demand:
+            return (
+                f"Category '{category}' needs {demand} garment-slot(s) across the plan, "
+                f"but suitable garments in that category only support {supply} total "
+                f"use(s) combined given their reuse limits."
+            )
     return None
+
+
+def _compute_compat_scores(
+    days: list[DaySpec],
+    wardrobe_by_category: dict[str, list[GarmentLike]],
+    style_profile: StyleProfileLike,
+) -> dict[tuple[int, str, int], float]:
+    """Precomputes compat_score[d,c,g] for every suitable (d,c,g) triple.
+
+    Per docs/scoring-model.md §2, the sub-scores that depend on "the rest of
+    the day's outfit" (colour_harmony, style_match, pattern_compat) cannot
+    reference actual decision-variable values and stay linear, so this uses
+    the documented category-pairwise approximation: for each day, the single
+    best-scoring (standalone, against an empty outfit) garment in each
+    required category stands in as that category's "most compatible
+    counterpart", and every other category's garment is scored against that
+    fixed set of counterparts (excluding its own category). This keeps every
+    score a precomputed constant while remaining a faithful, inspectable
+    upper-bound proxy for the true (sequential) score the backtracking search
+    computes.
+    """
+    compat_scores: dict[tuple[int, str, int], float] = {}
+    for day in days:
+        best_per_category: dict[str, GarmentLike] = {}
+        for category in day.required_categories:
+            suitable_candidates = [
+                g
+                for g in wardrobe_by_category.get(category, [])
+                if is_suitable(g, day.occasion, day.weather_condition)
+            ]
+            if not suitable_candidates:
+                continue
+            best_per_category[category] = max(
+                suitable_candidates,
+                key=lambda g: compat_score(g, [], day.occasion, day.weather_condition, style_profile)[0],
+            )
+
+        for category in day.required_categories:
+            outfit_so_far_approx = [
+                best_per_category[other_category]
+                for other_category in day.required_categories
+                if other_category != category and other_category in best_per_category
+            ]
+            for g in wardrobe_by_category.get(category, []):
+                if not is_suitable(g, day.occasion, day.weather_condition):
+                    continue
+                score, _ = compat_score(
+                    g, outfit_so_far_approx, day.occasion, day.weather_condition, style_profile
+                )
+                compat_scores[(day.day_index, category, g.id)] = score
+    return compat_scores
 
 
 def _build_model(
@@ -147,12 +212,39 @@ def _build_model(
         if occurrences:
             model.Add(sum(occurrences) <= max_reuse.get(g_id, 1))
 
-    # C5: no identical full outfit across two days.
-    # TODO: implement via AddAllDifferent over a per-day integer encoding of the
-    # chosen garment tuple (docs/math-formulation.md §4, constraint C5), e.g.:
-    #   day_encoding[d] = sum_c x[d,c,g] * g.id * BASE**index(c)   (as a linear
-    #   expression requires an auxiliary IntVar per day plus model.AddMultiplicationEquality
-    #   or an equivalent encoding); then model.AddAllDifferent(day_encodings).
+    # C5: no identical full outfit across two days, via AddAllDifferent over a
+    # per-day integer encoding of the chosen garment tuple (docs/math-formulation.md
+    # §4): days are grouped by their (sorted) required-category template, since
+    # the encoding only needs to be comparable -- and the AddAllDifferent only
+    # meaningful -- across days sharing the same categories (R_d1 = R_d2).
+    max_garment_id = max(all_garments) if all_garments else 0
+    base = max_garment_id + 1
+    days_by_template: dict[tuple[str, ...], list] = {}
+    for day in days:
+        template = tuple(sorted(day.required_categories))
+        days_by_template.setdefault(template, []).append(day)
+
+    for template, template_days in days_by_template.items():
+        if len(template_days) < 2:
+            continue  # nothing to differentiate
+        day_encodings = []
+        for day in template_days:
+            # garment_id_var[c] == sum_g g.id * x[d,c,g]; linear since g.id is a
+            # constant coefficient (only one x is ever 1, per C1).
+            weighted_terms = []
+            for position, category in enumerate(template):
+                vars_for_slot = [
+                    (g.id, x[(day.day_index, category, g.id)])
+                    for g in wardrobe_by_category.get(category, [])
+                    if (day.day_index, category, g.id) in x
+                ]
+                weight = base**position
+                weighted_terms.extend(g_id * weight * var for g_id, var in vars_for_slot)
+            max_value = sum((base**pos) * max_garment_id for pos in range(len(template)))
+            encoding_var = model.NewIntVar(0, max_value, f"outfit_encoding_d{day.day_index}")
+            model.Add(encoding_var == sum(weighted_terms))
+            day_encodings.append(encoding_var)
+        model.AddAllDifferent(day_encodings)
 
     # C6: locked garments.
     for (day_index, category), garment_id in locks.items():
@@ -187,10 +279,7 @@ def solve_two_stage(
             infeasibility_reason=precheck_reason,
         )
 
-    compat_scores: dict[tuple[int, str, int], float] = {}
-    # TODO: populate compat_scores[(day_index, category, garment_id)] via
-    # scoring_app.scoring.compat_score(...) using the category-pairwise
-    # approximation described in docs/scoring-model.md §2.
+    compat_scores = _compute_compat_scores(days, wardrobe_by_category, style_profile)
 
     # --- Stage 1: minimize distinct garments used ---
     model1, x1, u1 = _build_model(days, wardrobe_by_category, style_profile, max_reuse, locks, compat_scores)
@@ -222,7 +311,7 @@ def solve_two_stage(
     model2, x2, u2 = _build_model(days, wardrobe_by_category, style_profile, max_reuse, locks, compat_scores)
     model2.Add(sum(u2.values()) <= z1_star)
     model2.Maximize(
-        sum(var * int(compat_scores.get(key, 0) * 1000) for key, var in x2.items())
+        sum(var * round(compat_scores.get(key, 0) * 1_000_000) for key, var in x2.items())
     )  # scaled to integers; CP-SAT objectives are integer/linear
     solver2 = cp_model.CpSolver()
     solver2.parameters.max_time_in_seconds = config.stage2_time_limit_seconds
@@ -261,7 +350,7 @@ def solve_two_stage(
         plan_status=overall_status,
         assignment=assignment,
         distinct_garments_used=z1_star,
-        total_compatibility_score=solver2.ObjectiveValue() / 1000.0,
+        total_compatibility_score=solver2.ObjectiveValue() / 1_000_000.0,
         stage1=stage1_result,
         stage2=stage2_result,
     )
