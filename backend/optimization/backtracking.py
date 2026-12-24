@@ -55,6 +55,8 @@ class _SearchState:
     best_candidate: Optional[tuple[int, float]] = None  # (distinct_count, score), lexicographic
     best_assignment: Optional[dict[tuple[int, str], GarmentLike]] = None
     states_explored: int = 0
+    partial_score: float = 0.0
+    score_stack: list[float] = field(default_factory=list)
 
 
 def solve(
@@ -120,20 +122,36 @@ def _ordered_candidates(
         if not is_suitable(g, day.occasion, day.weather_condition):
             continue
         candidates.append(g)
-    # TODO: sort by compat_score(...) descending, per docs/backtracking-design.md §5.
-    # scored = [(compat_score(g, outfit_so_far, day.occasion, day.weather_condition,
-    #                         style_profile)[0], g) for g in candidates]
-    # scored.sort(key=lambda t: t[0], reverse=True)
-    # return [g for _, g in scored]
-    return candidates
+    scored = [
+        (compat_score(g, outfit_so_far, day.occasion, day.weather_condition, style_profile)[0], g)
+        for g in candidates
+    ]
+    scored.sort(key=lambda t: t[0], reverse=True)
+    return [g for _, g in scored]
 
 
-def _bound_prunes(state: _SearchState) -> bool:
-    """Branch-and-bound pruning rule 2/3 from docs/backtracking-design.md §3.
+def _bound_prunes(state: _SearchState, remaining_slots: int) -> bool:
+    """Branch-and-bound pruning rules 2/3 from docs/backtracking-design.md §3.
 
-    TODO: compare len(state.used_garments) [+ optimistic remaining score]
-    against state.best_candidate and return True if this branch cannot improve.
+    Compares `len(state.used_garments)` [+ optimistic remaining score] against
+    `state.best_candidate` and returns True if this branch cannot improve on
+    it, lexicographically ((distinct_count, score), fewer garments wins first).
     """
+    if state.best_candidate is None:
+        return False
+    best_count, best_score = state.best_candidate
+    current_count = len(state.used_garments)
+    if current_count > best_count:
+        # Rule 2: distinct-garment count only ever grows along a branch, so once
+        # it has already exceeded the best complete solution's count, this
+        # branch cannot win on the primary (lexicographically dominant) key.
+        return True
+    if current_count == best_count:
+        # Rule 3: optimistic upper bound on the remaining score (each unfilled
+        # slot can contribute at most 1.0, since compat_score's weights sum to 1).
+        optimistic_upper = state.partial_score + remaining_slots * 1.0
+        if optimistic_upper <= best_score:
+            return True
     return False
 
 
@@ -159,9 +177,14 @@ def _search(
         raise SearchBudgetExceeded()
 
     if slot_index == len(all_slots):
-        # TODO: compute total_compatibility_score by re-walking state.assignment
-        # with compat_score(...), then compare (len(used_garments), score)
-        # lexicographically against state.best_candidate and update if better.
+        candidate = (len(state.used_garments), state.partial_score)
+        is_better = state.best_candidate is None or (
+            candidate[0] < state.best_candidate[0]
+            or (candidate[0] == state.best_candidate[0] and candidate[1] > state.best_candidate[1])
+        )
+        if is_better:
+            state.best_candidate = candidate
+            state.best_assignment = dict(state.assignment)
         return
 
     day_index, category = all_slots[slot_index]
@@ -179,9 +202,12 @@ def _search(
     if locked_garment_id is not None:
         candidates = [g for g in candidates if g.id == locked_garment_id]
 
+    remaining_slots = len(all_slots) - slot_index
     for g in candidates:
-        if _bound_prunes(state):
+        if _bound_prunes(state, remaining_slots):
             continue
+
+        score, _ = compat_score(g, outfit_so_far, day.occasion, day.weather_condition, style_profile)
 
         # commit
         state.assignment[(day_index, category)] = g
@@ -189,6 +215,8 @@ def _search(
         is_new_garment = g.id not in state.used_garments
         if is_new_garment:
             state.used_garments.add(g.id)
+        state.partial_score += score
+        state.score_stack.append(score)
 
         day_completed = all(
             (day_index, c) in state.assignment for c in day.required_categories
@@ -200,6 +228,7 @@ def _search(
             )
             if _is_duplicate_outfit(outfit_tuple, state.completed_outfits):
                 # undo and skip this candidate (docs/backtracking-design.md constraint C5)
+                state.partial_score -= state.score_stack.pop()
                 state.usage_count[g.id] -= 1
                 if is_new_garment:
                     state.used_garments.discard(g.id)
@@ -223,6 +252,7 @@ def _search(
         # undo
         if day_completed:
             state.completed_outfits.pop()
+        state.partial_score -= state.score_stack.pop()
         state.usage_count[g.id] -= 1
         if is_new_garment:
             state.used_garments.discard(g.id)
